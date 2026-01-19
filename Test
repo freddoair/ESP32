@@ -1,0 +1,208 @@
+esphome:
+  name: esp32-oled-buanderie
+  friendly_name: ESP32 OLED Buanderie
+
+esp32:
+  board: esp32dev
+  framework:
+    type: arduino
+
+logger:
+api:
+ota:
+
+wifi:
+  ssid: !secret wifi_ssid
+  password: !secret wifi_password
+  ap:
+    ssid: "esp32-buanderie-fallback"
+    password: "12345678"
+
+captive_portal:
+
+i2c:
+  id: bus_a
+  sda: 21
+  scl: 22
+  scan: true
+  frequency: 100kHz
+
+globals:
+  # Timers "sous 10W depuis..."
+  - id: ll_below_start_ms
+    type: uint32_t
+    restore_value: no
+    initial_value: "0"
+
+  - id: sl_below_start_ms
+    type: uint32_t
+    restore_value: no
+    initial_value: "0"
+
+  # Clignotement
+  - id: blink_on
+    type: bool
+    restore_value: no
+    initial_value: "true"
+
+  # Animation tambour
+  - id: spin_phase
+    type: int
+    restore_value: no
+    initial_value: "0"
+
+  # Page affichée: 0 = lave-linge, 1 = seche-linge
+  - id: page
+    type: int
+    restore_value: no
+    initial_value: "0"
+
+interval:
+  # Clignotement (pour état "fini")
+  - interval: 500ms
+    then:
+      - lambda: |-
+          id(blink_on) = !id(blink_on);
+
+  # Animation tambour
+  - interval: 250ms
+    then:
+      - lambda: |-
+          id(spin_phase) = (id(spin_phase) + 1) % 4;
+
+  # Alternance affichage (4s / 4s)
+  - interval: 4s
+    then:
+      - lambda: |-
+          id(page) = (id(page) + 1) % 2;
+
+sensor:
+  # Puissance lave-linge
+  - platform: homeassistant
+    id: ll_power
+    entity_id: sensor.prise_16a_lave_linge_power
+    internal: true
+    on_value:
+      then:
+        - lambda: |-
+            if (!id(ll_power).has_state()) return;
+            float p = id(ll_power).state;
+            if (isnan(p)) return;
+
+            const float THRESH_RUN_W = 10.0f;
+
+            if (p > THRESH_RUN_W) {
+              id(ll_below_start_ms) = 0;
+              return;
+            }
+            if (id(ll_below_start_ms) == 0) {
+              id(ll_below_start_ms) = millis();
+            }
+
+  # Puissance seche-linge
+  - platform: homeassistant
+    id: sl_power
+    entity_id: sensor.prise_16a_seche_linge_power
+    internal: true
+    on_value:
+      then:
+        - lambda: |-
+            if (!id(sl_power).has_state()) return;
+            float p = id(sl_power).state;
+            if (isnan(p)) return;
+
+            const float THRESH_RUN_W = 10.0f;
+
+            if (p > THRESH_RUN_W) {
+              id(sl_below_start_ms) = 0;
+              return;
+            }
+            if (id(sl_below_start_ms) == 0) {
+              id(sl_below_start_ms) = millis();
+            }
+
+font:
+  - file: "gfonts://Roboto Mono"
+    id: mono
+    size: 14
+
+display:
+  - platform: ssd1306_i2c
+    i2c_id: bus_a
+    model: "SSD1306 128x64"
+    address: 0x3C
+    update_interval: 500ms
+    lambda: |-
+      const float THRESH_RUN_W = 10.0f;
+      const uint32_t WAIT_MS = 300000; // 5 minutes
+
+      // Clear (compatible API)
+      it.clear();
+
+      // Choix du caractère d'animation
+      char spin = '|';
+      if (id(spin_phase) == 0) spin = '|';
+      else if (id(spin_phase) == 1) spin = '/';
+      else if (id(spin_phase) == 2) spin = '-';
+      else spin = '\\';
+
+      // Sélection appareil selon page
+      bool show_washer = (id(page) == 0);
+
+      // Lecture puissance + timer selon appareil
+      bool has_p = false;
+      float p = NAN;
+      uint32_t below_start = 0;
+      const char* title = "";
+
+      if (show_washer) {
+        title = "LAVE-LINGE";
+        has_p = id(ll_power).has_state() && !isnan(id(ll_power).state);
+        p = has_p ? id(ll_power).state : NAN;
+        below_start = id(ll_below_start_ms);
+      } else {
+        title = "SECHE-LINGE";
+        has_p = id(sl_power).has_state() && !isnan(id(sl_power).state);
+        p = has_p ? id(sl_power).state : NAN;
+        below_start = id(sl_below_start_ms);
+      }
+
+      bool running = has_p && (p > THRESH_RUN_W);
+
+      bool below_long = false;
+      if (has_p && !running && below_start != 0) {
+        below_long = (millis() - below_start) >= WAIT_MS;
+      }
+
+      // Clignote si "fini depuis >5 min"
+      bool show_machine = true;
+      if (below_long) show_machine = id(blink_on);
+
+      // En-tête
+      it.print(0, 0, id(mono), title);
+
+      // Puissance
+      if (has_p) it.printf(0, 16, id(mono), "P: %.1f W", p);
+      else it.print(0, 16, id(mono), "P: N/A");
+
+      // Machine ASCII (gauche)
+      if (show_machine) {
+        it.print(0, 32, id(mono), "[=====]");
+        if (running) {
+          it.printf(0, 46, id(mono), "[ (%c) ]", spin);
+        } else {
+          it.print(0, 46, id(mono), "[ ( ) ]");
+        }
+      }
+
+      // Etat (droite)
+      it.print(72, 32, id(mono), "Etat:");
+      if (!has_p) {
+        it.print(72, 46, id(mono), "N/A");
+      } else if (running) {
+        it.print(72, 46, id(mono), "Cycle");
+      } else if (below_long) {
+        it.print(72, 46, id(mono), "Fini");
+      } else {
+        it.print(72, 46, id(mono), "Pause");
+      }
