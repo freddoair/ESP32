@@ -15,8 +15,8 @@ wifi:
   ssid: !secret wifi_ssid
   password: !secret wifi_password
   ap:
-    ssid: "esp32-buanderie-fallback"
-    password: "12345678"
+    ssid: "XXXX"
+    password: "XXXX"
 
 captive_portal:
 
